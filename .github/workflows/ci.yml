@@ -419,8 +419,9 @@ jobs:
           private-key: ${{ secrets.MININGOS_READ_APP_PRIVATE_KEY }}
 
       # No node_modules cache: the install under this npm is what the leg tests.
+      # Omit optional deps (@qvac/cli pulls ~3.2 GB of native inference prebuilds).
       - name: Install dependencies
-        run: npm ci --no-audit --no-fund
+        run: npm ci --omit=optional --no-audit --no-fund
 
       - name: Test
         run: npm test --if-present

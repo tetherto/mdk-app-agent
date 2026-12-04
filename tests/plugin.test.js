@@ -44,17 +44,20 @@ function loadAgentPlugin (events, record, opts = {}) {
     config: Object.freeze({
       agent: Object.freeze({
         approvalTimeoutMs: opts.approvalTimeoutMs || APPROVAL_TIMEOUT_MS,
+        ...(opts.provider ? { provider: opts.provider } : {}),
+        ...(opts.downloadModel ? { downloadModel: opts.downloadModel } : {}),
         // async, like the real createAgent's createSession — a synchronous double
         // let a missing `await` in the controller pass every test in this file.
-        factory: async () => ({ ...opts.agent, createSession: async () => opts.session || scriptedSession(events, record) })
+        factory: opts.factory || (async () => ({ ...opts.agent, createSession: async () => opts.session || scriptedSession(events, record) }))
       })
     }),
     logger: opts.logger || { error () {}, warn () {}, info () {}, debug () {} },
+    onReady: opts.onReady,
     dataProxy: {}
   })
   const plugin = loadPlugin(PLUGIN_DIR, context)
-  const [create, message, approve, remove] = plugin.routes.map(r => r._handler)
-  return { create, message, approve, remove }
+  const [status, create, message, approve, remove] = plugin.routes.map(r => r._handler)
+  return { status, create, message, approve, remove }
 }
 
 function makeReq (user, perms, extra = {}) {
@@ -103,7 +106,7 @@ function parseFrames (res) {
 
 async function waitFor (predicate, timeoutMs = 2000) {
   const start = Date.now()
-  while (!predicate()) {
+  while (!(await predicate())) {
     if (Date.now() - start > timeoutMs) throw new Error('waitFor timed out')
     await new Promise(resolve => setTimeout(resolve, 5))
   }
@@ -513,4 +516,266 @@ test('agent plugin - tools withheld by strict gating are logged when the agent i
   t.is(warnings.length, 1, 'one warning for the whole skipped set')
   t.ok(warnings[0].includes('site_summary (not agent-enabled)'), 'names the tool and why it was skipped')
   t.ok(warnings[0].includes('strictToolGating'), 'points at the setting that admits it')
+})
+
+test('agent plugin - manifest defaults agent.provider to QVAC managed mode', (t) => {
+  const manifest = require(path.join(PLUGIN_DIR, 'mdk-plugin.json'))
+  const providerSetup = manifest.setup.find(s => s.key === 'agent.provider')
+  t.ok(providerSetup, 'agent.provider setup entry exists')
+  const parsed = JSON.parse(providerSetup.default)
+  t.alike(parsed, { kind: 'qvac', model: 'qwen3-4b' }, 'defaults to local QVAC managed mode without baseURL')
+})
+
+test('agent plugin - starts the model at boot via onReady and logs waitReady events', async (t) => {
+  const readyCbs = []
+  const infos = []
+  const warnings = []
+  let creates = 0
+  let waitReadyCalls = 0
+  const logger = {
+    error () {},
+    debug () {},
+    info: (...args) => infos.push(args.join(' ')),
+    warn: (...args) => warnings.push(args.join(' '))
+  }
+  const { create } = loadAgentPlugin(PLAIN_TURN, {}, {
+    logger,
+    onReady: (fn) => readyCbs.push(fn),
+    factory: async () => {
+      creates++
+      return {
+        waitReady: async ({ onWait, onWarning }) => {
+          waitReadyCalls++
+          onWait(1, 3000)
+          onWarning('running on CPU')
+          return 3000
+        },
+        createSession: async () => scriptedSession(PLAIN_TURN, {})
+      }
+    }
+  })
+
+  t.is(readyCbs.length, 1, 'registered one onReady hook')
+  t.is(creates, 0, 'does not start before onReady fires')
+
+  readyCbs[0]()
+  await waitFor(() => waitReadyCalls === 1)
+
+  t.is(creates, 1, 'created the agent on boot')
+  t.ok(infos.some(m => m.includes('agent model loading')), 'logged model loading wait')
+  t.ok(warnings.some(m => m.includes('running on CPU')), 'logged provider warning')
+
+  await create(makeReq('op-a', CHAT))
+  t.is(creates, 1, 'first session reuses the boot-warmed agent')
+})
+
+test('agent plugin - a failed boot waitReady closes the agent and lets the next request retry', async (t) => {
+  const readyCbs = []
+  const errors = []
+  let attempts = 0
+  let closed = 0
+  const logger = {
+    info () {},
+    warn () {},
+    debug () {},
+    error: (...args) => errors.push(args.join(' '))
+  }
+  const { create } = loadAgentPlugin(PLAIN_TURN, {}, {
+    logger,
+    onReady: (fn) => readyCbs.push(fn),
+    factory: async () => {
+      attempts++
+      const attempt = attempts
+      return {
+        waitReady: async () => {
+          if (attempt === 1) throw new Error('model download failed')
+          return 100
+        },
+        close: async () => { closed++ },
+        createSession: async () => scriptedSession(PLAIN_TURN, {})
+      }
+    }
+  })
+
+  readyCbs[0]()
+  await waitFor(() => errors.length === 1)
+
+  t.is(closed, 1, 'closed the failed agent before clearing cache')
+  t.ok(errors[0].includes('model download failed'), 'logged the startup failure')
+
+  const { sessionId } = await create(makeReq('op-a', CHAT))
+  t.ok(sessionId, 'next request retried and succeeded')
+  t.is(attempts, 2, 'constructed a fresh agent on retry')
+})
+
+test('agent plugin - GET /agent/status tracks idle -> downloading -> loading -> ready', async (t) => {
+  const readyCbs = []
+  let finishDownload
+  let finishLoad
+  const { status } = loadAgentPlugin(PLAIN_TURN, {}, {
+    onReady: (fn) => readyCbs.push(fn),
+    provider: { kind: 'qvac', model: 'qwen3-4b' },
+    downloadModel: async (model, { onProgress }) => {
+      onProgress({ progress: 0.42, downloadedBytes: 1000, totalBytes: 2380 })
+      await new Promise(resolve => { finishDownload = resolve })
+      return { skipped: false, modelId: 'QWEN3_4B_INST_Q4_K_M' }
+    },
+    factory: async () => ({
+      provider: { modelId: 'QWEN3_4B_INST_Q4_K_M' },
+      waitReady: async () => {
+        await new Promise(resolve => { finishLoad = resolve })
+        return 50
+      },
+      createSession: async () => scriptedSession(PLAIN_TURN, {})
+    })
+  })
+
+  t.is((await status()).state, 'idle', 'starts idle before onReady')
+
+  readyCbs[0]()
+  await waitFor(() => typeof finishDownload === 'function')
+  const dl = await status()
+  t.is(dl.state, 'downloading', 'reports downloading state')
+  t.is(dl.model, 'QWEN3_4B_INST_Q4_K_M', 'resolves model alias')
+  t.is(dl.progress, 0.42, 'reports normalized 0..1 progress')
+  t.is(dl.downloadedBytes, 1000, 'reports downloaded bytes')
+  t.is(dl.totalBytes, 2380, 'reports total bytes')
+  t.is(dl.error, null, 'no error while downloading')
+
+  finishDownload()
+  await waitFor(() => typeof finishLoad === 'function')
+  const loading = await status()
+  t.is(loading.state, 'loading', 'transitions to loading after download')
+  t.is(loading.progress, null, 'clears byte progress while loading into memory')
+
+  finishLoad()
+  await waitFor(async () => (await status()).state === 'ready')
+  const ready = await status()
+  t.is(ready.state, 'ready', 'reaches ready after waitReady resolves')
+  t.is(ready.error, null, 'no error when ready')
+})
+
+test('agent plugin - GET /agent/status reports error on failure and clears on retry', async (t) => {
+  const readyCbs = []
+  let fail = true
+  const { status, create } = loadAgentPlugin(PLAIN_TURN, {}, {
+    onReady: (fn) => readyCbs.push(fn),
+    provider: { kind: 'qvac', model: 'qwen3-4b' },
+    factory: async () => ({
+      waitReady: async () => {
+        if (fail) throw new Error('gpu init failed')
+        return 10
+      },
+      createSession: async () => scriptedSession(PLAIN_TURN, {})
+    })
+  })
+
+  readyCbs[0]()
+  await waitFor(async () => (await status()).state === 'error')
+  const failed = await status()
+  t.is(failed.state, 'error', 'reports error state')
+  t.is(failed.error, 'gpu init failed', 'carries the error message')
+
+  fail = false
+  await create(makeReq('op-a', CHAT))
+  const recovered = await status()
+  t.is(recovered.state, 'ready', 'recovers to ready after retry succeeds')
+  t.is(recovered.error, null, 'clears previous error')
+})
+
+test('model-download - normalizes progress, closes SDK, and skips cleanly when SDK is missing', async (t) => {
+  const { resolveModelId, downloadModel } = require('../lib/model-download')
+  t.is(resolveModelId('qwen3-4b'), 'QWEN3_4B_INST_Q4_K_M', 'maps qwen3-4b alias')
+  t.is(resolveModelId('CUSTOM_MODEL'), 'CUSTOM_MODEL', 'passes explicit ids through')
+
+  const skipped = await downloadModel('qwen3-4b', { loadSdk: async () => null })
+  t.alike(skipped, { skipped: true, reason: 'sdk_unavailable', modelId: 'QWEN3_4B_INST_Q4_K_M' }, 'skips when SDK is not installed')
+
+  const seen = []
+  let closed = 0
+  let receivedAsset = null
+  const result = await downloadModel('qwen3-4b', {
+    loadSdk: async () => ({
+      QWEN3_4B_INST_Q4_K_M: 'pear://qwen3-4b',
+      downloadAsset: async ({ assetSrc, onProgress }) => {
+        receivedAsset = assetSrc
+        onProgress({ percentage: 50, downloaded: 500, total: 1000 })
+        onProgress({ percentage: 100, downloaded: 1000, total: 1000 })
+      },
+      close: async () => { closed++ }
+    }),
+    onProgress: (p) => seen.push(p)
+  })
+
+  t.alike(result, { skipped: false, modelId: 'QWEN3_4B_INST_Q4_K_M' }, 'returns completed download')
+  t.is(receivedAsset, 'pear://qwen3-4b', 'uses catalog assetSrc exported by @qvac/sdk')
+  t.alike(seen, [
+    { progress: 0.5, downloadedBytes: 500, totalBytes: 1000 },
+    { progress: 1, downloadedBytes: 1000, totalBytes: 1000 }
+  ], 'normalizes percentage to 0..1 with byte counts')
+  t.is(closed, 1, 'always closes the SDK after download')
+})
+
+test('agent plugin - normalizes managed QVAC provider model alias and default tools config', async (t) => {
+  let received = null
+  const { create } = loadAgentPlugin(PLAIN_TURN, {}, {
+    provider: { kind: 'qvac', model: 'qwen3-4b' },
+    factory: async (cfg) => {
+      received = cfg
+      return { createSession: async () => scriptedSession(PLAIN_TURN, {}) }
+    }
+  })
+
+  await create(makeReq('op-a', CHAT))
+  t.is(received.provider.model, 'QWEN3_4B_INST_Q4_K_M', 'resolves qwen3-4b alias before passing to createAgent')
+  t.alike(received.provider.modelConfig, { tools: true }, 'enables tools: true by default in managed mode')
+
+  let overrideReceived = null
+  const override = loadAgentPlugin(PLAIN_TURN, {}, {
+    provider: { kind: 'qvac', mode: 'managed', baseURL: 'http://127.0.0.1:11500/v1', model: 'qwen3-4b', modelConfig: { tools: false, ctx_size: 8192 } },
+    factory: async (cfg) => {
+      overrideReceived = cfg
+      return { createSession: async () => scriptedSession(PLAIN_TURN, {}) }
+    }
+  })
+
+  await override.create(makeReq('op-a', CHAT))
+  t.is(overrideReceived.provider.model, 'QWEN3_4B_INST_Q4_K_M', 'explicit mode: managed wins over baseURL')
+  t.alike(overrideReceived.provider.modelConfig, { tools: false, ctx_size: 8192 }, 'preserves explicit modelConfig overrides')
+
+  let externalReceived = null
+  const external = loadAgentPlugin(PLAIN_TURN, {}, {
+    provider: { kind: 'qvac', baseURL: 'http://127.0.0.1:11500/v1', model: 'qwen3-4b' },
+    factory: async (cfg) => {
+      externalReceived = cfg
+      return { createSession: async () => scriptedSession(PLAIN_TURN, {}) }
+    }
+  })
+
+  await external.create(makeReq('op-a', CHAT))
+  t.is(externalReceived.provider.model, 'qwen3-4b', 'leaves external mode provider untouched')
+  t.is(externalReceived.provider.modelConfig, undefined, 'does not inject modelConfig in external mode')
+})
+
+test('model-download - trims aliases, ignores prototype keys, and handles NaN percentage', async (t) => {
+  const { resolveModelId, downloadModel } = require('../lib/model-download')
+  t.is(resolveModelId(' qwen3-4b '), 'QWEN3_4B_INST_Q4_K_M', 'trims whitespace before alias lookup')
+  t.is(resolveModelId('toString'), 'toString', 'ignores Object.prototype keys')
+
+  const seen = []
+  await downloadModel('qwen3-4b', {
+    loadSdk: async () => ({
+      QWEN3_4B_INST_Q4_K_M: 'pear://qwen3-4b',
+      downloadAsset: async ({ onProgress }) => {
+        onProgress({ percentage: NaN, downloaded: 500, total: 1000 })
+        onProgress({ percentage: Infinity, downloaded: Infinity, total: 1000 })
+      }
+    }),
+    onProgress: (p) => seen.push(p)
+  })
+
+  t.alike(seen, [
+    { progress: 0.5, downloadedBytes: 500, totalBytes: 1000 },
+    { progress: null, downloadedBytes: null, totalBytes: 1000 }
+  ], 'falls back to byte ratio on NaN percentage and rejects non-finite values')
 })

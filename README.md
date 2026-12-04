@@ -27,7 +27,7 @@ spec:
       mount: /
       config:
         agent:
-          provider: { kind: qvac, model: qwen3-4b, baseURL: http://127.0.0.1:11500/v1 }
+          provider: { kind: qvac, model: qwen3-4b }
           mcp:
             url: http://127.0.0.1:3947/mcp
             credential:
@@ -64,10 +64,10 @@ The manifest's `setup` block asks for these values, read from `config.agent` at 
 | `mode`        | Optional | `'external'` or `'managed'` | `'external'` if `baseURL` is set, else `'managed'` | Picks how the agent reaches the model |
 | `baseURL`     | Optional | `string` | None    | Required in `external` mode: the URL of an already-running OpenAI-compatible server |
 | `apiKey`      | Optional | `string` | `qvac`  | Used only in `external` mode                         |
-| `modelConfig` | Optional | `object` | `{ ctx_size: 16384, reasoning_budget: 0 }` | Used only in `managed` mode; overrides `qvac serve`'s own defaults, which are too small to use as-is |
+| `modelConfig` | Optional | `object` | `{ ctx_size: 16384, reasoning_budget: 0, tools: true }` | Used only in `managed` mode; overrides `qvac serve`'s own defaults, which are too small to use as-is |
 
-**`external`** connects to an already-running OpenAI-compatible server at `baseURL`, any such server and not only QVAC's own.
-**`managed`** has the agent spawn and own the QVAC server itself for `model`, which needs the agent and the GPU on the same OS.
+**`managed`** (the default when `baseURL` is omitted) has the agent spawn and own the QVAC server itself for `model` at app boot using the bundled `@qvac/cli` (`optionalDependencies`), which needs the agent and the GPU on the same OS.
+**`external`** connects to an already-running OpenAI-compatible server at `baseURL` (such as a shared inference machine), any such server and not only QVAC's own.
 
 ### MCP shape
 
@@ -90,10 +90,33 @@ MCP tool server run elsewhere.
 
 | Route                   | Method + path                                    | Notes                                |
 | ----------------------- | ------------------------------------------------ | ------------------------------------ |
+| `agent.status`          | `GET /agent/status`                              | Model lifecycle state (`idle`, `downloading`, `loading`, `ready`, `error`) and download progress for the Chat UI |
 | `agent.session.create`  | `POST /agent/sessions`                           |                                      |
 | `agent.session.message` | `POST /agent/sessions/:id/messages`              | `text/event-stream`; events carry `turnId`, `seq`, and `approvalId` on `pending_approval` |
 | `agent.approval.decide` | `POST /agent/sessions/:id/approvals/:approvalId` | Fail-safe timeout: the write does not run (reported as expired from `@tetherto/mdk-agent` 0.13.1). An approval names the identity the Gateway verified |
 | `agent.session.delete`  | `DELETE /agent/sessions/:id`                     |                                      |
+
+### Status response (`GET /agent/status`)
+
+Poll `GET /agent/status` (for example every 1–2 seconds while `state` is `downloading` or `loading`) to drive a chat loading/download indicator:
+
+```json
+{
+  "state": "downloading",
+  "model": "QWEN3_4B_INST_Q4_K_M",
+  "progress": 0.42,
+  "downloadedBytes": 1073741824,
+  "totalBytes": 2550000000,
+  "elapsedMs": 14200,
+  "error": null
+}
+```
+
+- `idle`: app started, model warmup has not begun yet.
+- `downloading`: fetching the model file into `~/.qvac` (`progress` is `0..1`, `downloadedBytes` / `totalBytes` are bytes). Skipped automatically when the model is already cached (e.g. downloaded during `mdk add app`).
+- `loading`: `qvac serve` is loading the model into GPU/RAM (`progress` is `null`; show an indeterminate loading bar with `elapsedMs`).
+- `ready`: readiness probe succeeded; chat is ready to answer.
+- `error`: startup failed (`error` carries the message); the next session request retries.
 
 Sessions bind to the caller's identity: the `kind:sub` of the token the Gateway verified against `spec.rbac` (so a user and a
 service account with the same name never share sessions), else an older `authVerifier`'s `req._info.user`. A Gateway running
@@ -139,7 +162,7 @@ resume order, the timeout path (write blocked, reported as expired), and per-ide
 Node 24 or later. Install, lint and test:
 
 ```bash
-npm install
+npm install --omit=optional
 npm run lint
 npm test
 ```
