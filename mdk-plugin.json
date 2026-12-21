@@ -5,9 +5,9 @@
   "setup": [
     {
       "key": "agent.provider",
-      "prompt": "Agent model provider (JSON; point baseURL at a running OpenAI-compatible endpoint, e.g. `./node_modules/.bin/qvac serve openai`. Edit or Enter to accept)",
+      "prompt": "Agent model provider (JSON; starts a local QVAC model in managed mode by default. Set baseURL to connect to an external OpenAI-compatible server instead. Edit or Enter to accept)",
       "type": "json",
-      "default": "{\"kind\":\"qvac\",\"model\":\"qwen3-4b\",\"baseURL\":\"http://127.0.0.1:11500/v1\"}"
+      "default": "{\"kind\":\"qvac\",\"model\":\"qwen3-4b\"}"
     },
     {
       "key": "agent.mcp",
@@ -23,6 +23,17 @@
     }
   ],
   "routes": [
+    {
+      "id": "agent.status",
+      "method": "GET",
+      "path": "/agent/status",
+      "handler": "./controllers/status.js",
+      "description": "Returns the agent model's lifecycle state (idle, downloading, loading, ready, error) and download progress.",
+      "auth": true,
+      "errors": [
+        "ERR_AUTH_PERM_DENIED"
+      ]
+    },
     {
       "id": "agent.session.create",
       "method": "POST",
