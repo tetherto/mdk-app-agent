@@ -27,7 +27,7 @@
     "@tetherto/mdk-gateway": "1.0.0",
     "@tetherto/mdk-agent": "1.0.0",
     "ai": "^7.0.0",
-    "zod": "^4.0.0"
+    "zod": "^4.6.7"
   },
   "optionalDependencies": {
     "@qvac/cli": "0.20.0"
@@ -35,5 +35,8 @@
   "devDependencies": {
     "brittle": "3.18.0",
     "standard": "17.1.0"
+  },
+  "overrides": {
+    "zod": "$zod"
   }
 }
